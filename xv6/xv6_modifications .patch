@@ -1,0 +1,533 @@
+--- a/Makefile
++++ b/Makefile
+@@ -19,6 +19,17 @@
+ CFLAGS = -Wall -Werror -O -fno-omit-frame-pointer -ggdb
+ CFLAGS += $(shell $(CC) -fno-stack-protector -E -x c /dev/null >/dev/null 2>&1 && echo -fno-stack-protector)
+ 
++# Add scheduler definitions based on make flag
++ifeq ($(SCHEDULER), FCFS)
++  CFLAGS += -DFCFS
++endif
++ifeq ($(SCHEDULER), CFS)
++  CFLAGS += -DCFS
++endif
++ifeq ($(SCHEDULER), MLFQ)
++  CFLAGS += -DMLFQ
++endif
++
+ LS = ls -l
+ 
+ TOOLPREFIX = 
+--- a/kernel/defs.h
++++ b/kernel/defs.h
+@@ -82,6 +82,8 @@
+ void            wakeup(void*);
+ void            yield(void);
+ void            procdump(void);
++void            demote_proc(struct proc* p);
++void            boost_all_procs(void);
+ 
+ // swtch.S
+ void            swtch(struct context**, struct context*);
+@@ -113,6 +115,7 @@
+ int             sys_getpid(void);
+ int             sys_sbrk(void);
+ int             sys_sleep(void);
++uint            sys_getreadcount(void);
+ int             sys_uptime(void);
+ int             sys_open(void);
+ int             sys_write(void);
+@@ -124,6 +127,7 @@
+ 
+ // sysfile.c
+ struct file* filealloc(void);
++void            fileinit(void);
+ void            fileclose(struct file*);
+ struct file* filedup(struct file*);
+ void            fileread(struct file*, char*, int);
+--- a/kernel/proc.c
++++ b/kernel/proc.c
+@@ -7,6 +7,19 @@
+ #include "proc.h"
+ #include "x86.h"
+ 
++// From Linux kernel sched.h
++// NICE_0_WEIGHT is 1024. Table maps nice values -20 to +19.
++// Index 20 corresponds to nice 0.
++const int prio_to_weight[40] = {
++ /* -20 */     88761,     71755,     56483,     46273,     36291,
++ /* -15 */     29154,     23254,     18705,     14949,     11916,
++ /* -10 */      9548,      7620,      6100,      4904,      3906,
++ /* -5 */      3121,      2501,      1991,      1586,      1277,
++ /* 0 */      1024,       820,       655,       526,       423,
++ /* 5 */       335,       272,       215,       172,       137,
++ /* 10 */       110,        87,        70,        56,        45,
++ /* 15 */        36,        29,        23,        18,        15,
++};
++
+ struct {
+   struct spinlock lock;
+   struct proc proc[NPROC];
+@@ -74,7 +87,31 @@
+   p->context = (struct context*)sp;
+   memset(p->context, 0, sizeof *p->context);
+   p->context->eip = (uint)forkret;
+-
++  
++  // NEW SCHEDULER FIELDS
++  p->creation_time = ticks; // For FCFS
++  p->nice = 0;              // Default nice 0
++  p->weight = prio_to_weight[20]; // nice 0 -> index 20 -> weight 1024
++  p->time_slice = 3;        // Default/min slice
++  p->ticks_in_slice = 0;
++  p->priority_level = 0;    // MLFQ: New processes to Q0
++  p->ticks_in_queue = 0;
++
++  // For CFS: New process vruntime should be set to the minimum
++  // vruntime currently in the system to avoid starvation.
++  struct proc* p_iter;
++  uint min_vruntime = (uint)-1; // Max uint
++  int active_proc_found = 0;
++  
++  acquire(&ptable.lock);
++  for(p_iter = ptable.proc; p_iter < &ptable.proc[NPROC]; p_iter++){
++    if(p_iter->state == RUNNABLE || p_iter->state == RUNNING || p_iter->state == SLEEPING) {
++      if(p_iter->vruntime < min_vruntime) {
++        min_vruntime = p_iter->vruntime;
++        active_proc_found = 1;
++      }
++    }
++  }
++  release(&ptable.lock);
++
++  if(active_proc_found)
++    p->vruntime = min_vruntime; // Start at the current floor
++  else
++    p->vruntime = 0; // First process
++  
+   return p;
+ }
+ 
+@@ -231,6 +268,9 @@
+       if(p->state == SLEEPING && p->chan == chan){
+         p->state = RUNNABLE;
++        #if defined(MLFQ)
++        p->ticks_in_queue = 0; // Reset slice on I/O completion/wakeup
++        #endif
+       }
+     }
+     release(&ptable.lock);
+@@ -321,29 +361,164 @@
+   cprintf("\n");
+ }
+ 
++// Helper to reset ticks and demote priority (if not already lowest)
++void
++demote_proc(struct proc* p)
++{
++  if(p->priority_level < 3)
++    p->priority_level++; // Demote to next lower queue
++  p->ticks_in_queue = 0;   // Reset tick counter for the new queue
++}
++
++// Helper to boost all processes to the highest priority queue
++void
++boost_all_procs(void)
++{
++  struct proc *p;
++  acquire(&ptable.lock);
++  for(p = ptable.proc; p < &ptable.proc[NPROC]; p++){
++    if(p->state != UNUSED){
++      p->priority_level = 0;
++      p->ticks_in_queue = 0;
++    }
++  }
++  release(&ptable.lock);
++}
++
++
+ //PAGEBREAK: 42
+ // Per-CPU process scheduler.
+ // Each CPU calls scheduler() after setting itself up.
+ // Scheduler never returns.  It loops, doing:
+-//  - choose a process to run
+-//  - swtch to start running that process
+-//  - eventually that process transfers control
+-//      via swtch back to the scheduler.
++//  - choose a process to run based on compiled policy
++//  - swtch to start running that process
++//  - eventually that process transfers control via swtch back to the scheduler.
+ void
+ scheduler(void)
+ {
+   struct proc *p;
+   struct cpu *c = mycpu();
+   c->proc = 0;
+-  
++
+   for(;;){
+     // Enable interrupts on this processor.
+     sti();
+ 
+-    // Loop over process table looking for process to run.
++
++#if defined(CFS)
++    // Completely Fair Scheduler (CFS) Implementation
++    struct proc *min_vruntime_proc = 0;
++    uint num_runnable = 0;
++    uint target_latency = 48; // Target latency in ticks
++    uint min_slice = 3;       // Minimum time slice
++
+     acquire(&ptable.lock);
++
++    // 1. Count runnable processes
++    for(p = ptable.proc; p < &ptable.proc[NPROC]; p++){
++      if(p->state == RUNNABLE)
++        num_runnable++;
++    }
++
++    // 2. Find process with minimum vruntime
++    uint min_vruntime = (uint)-1; // Max uint value
++    for(p = ptable.proc; p < &ptable.proc[NPROC]; p++){
++      if(p->state != RUNNABLE)
++        continue;
++
++      if(p->vruntime < min_vruntime){
++        min_vruntime = p->vruntime;
++        min_vruntime_proc = p;
++      }
++    }
++
++    // 3. Log scheduling decision if we found a process
++    if(min_vruntime_proc) {
++      cprintf("\n[Scheduler Tick]\n");
++      for(p = ptable.proc; p < &ptable.proc[NPROC]; p++){
++        if(p->state == RUNNABLE)
++          cprintf("PID: %d | vRuntime: %d\n", p->pid, p->vruntime);
++      }
++      cprintf("--> Scheduling PID %d (lowest vRuntime)\n", min_vruntime_proc->pid);
++    }
++
++    p = min_vruntime_proc;
++
++    if(p){
++      // 4. Calculate time slice
++      uint slice = target_latency;
++      if (num_runnable > 0)
++        slice = target_latency / num_runnable;
++      if (slice < min_slice)
++        slice = min_slice;
++      
++      p->time_slice = slice;
++      p->ticks_in_slice = 0; // Reset slice counter
++
++      // Switch to chosen process.
++      c->proc = p;
++      switchuvm(p);
++      p->state = RUNNING;
++      swtch(&(c->scheduler), p->context);
++      switchkvm();
++
++      // Process is done running for now.
++      c->proc = 0;
++    }
++    release(&ptable.lock);
++
++#elif defined(FCFS)
++    // First Come First Serve (Preemptive) Implementation
++    struct proc *oldest_proc = 0;
++    uint min_creation_time = (uint)-1; // Max uint value
++
++    acquire(&ptable.lock);
++    // Find runnable process with the earliest creation time
++    for(p = ptable.proc; p < &ptable.proc[NPROC]; p++){
++      if(p->state != RUNNABLE)
++        continue;
++      
++      if(p->creation_time < min_creation_time){
++        min_creation_time = p->creation_time;
++        oldest_proc = p;
++      }
++    }
++
++    p = oldest_proc;
++
++    if(p){
++      // Switch to chosen process.
++      c->proc = p;
++      switchuvm(p);
++      p->state = RUNNING;
++      swtch(&(c->scheduler), p->context);
++      switchkvm();
++
++      // Process is done running for now.
++      c->proc = 0;
++    }
++    release(&ptable.lock);
++
++#elif defined(MLFQ)
++    // Multi-level Feedback Queue (MLFQ) Implementation
++    struct proc *chosen_proc = 0;
++    int current_queue;
++
++    acquire(&ptable.lock);
++
++    // Find highest-priority process to run
++    // Iterate queues from 0 (highest) to 3 (lowest)
++    for(current_queue = 0; current_queue <= 3; current_queue++){
++      for(p = ptable.proc; p < &ptable.proc[NPROC]; p++){
++        if(p->state == RUNNABLE && p->priority_level == current_queue){
++          chosen_proc = p;
++          goto found_mlfq_proc; // Found one, exit queue search
++        }
++      }
++    }
++    
++found_mlfq_proc:
++    p = chosen_proc; // Use the found process (or null if none)
++
++    if(p){
++      // Switch to chosen process.
++      c->proc = p;
++      switchuvm(p);
++      p->state = RUNNING;
++      swtch(&(c->scheduler), p->context);
++      switchkvm();
++
++      // Process is done running for now.
++      c->proc = 0;
++    }
++    release(&ptable.lock);
++
++#else
++    // Default Round Robin Scheduler
++    acquire(&ptable.lock);
+     for(p = ptable.proc; p < &ptable.proc[NPROC]; p++){
+       if(p->state != RUNNABLE)
+         continue;
+@@ -359,7 +534,8 @@
+       c->proc = 0;
+     }
+     release(&ptable.lock);
+-
++#endif
++    
+   }
+ }
+ 
+--- a/kernel/proc.h
++++ b/kernel/proc.h
+@@ -40,4 +40,13 @@
+   struct file *ofile[NOFILE];  // Open files
+   struct inode *cwd;           // Current directory
+   char name[16];               // Process name (debugging)
++
++  // Scheduler fields
++  uint creation_time;    // For FCFS: Ticks timestamp when created
++  int nice;              // For CFS: Nice value (-20 to 19)
++  uint weight;           // For CFS: Cached weight from nice value
++  uint vruntime;         // For CFS: Virtual runtime
++  uint time_slice;       // For CFS: Calculated time slice
++  uint ticks_in_slice;   // For CFS: Ticks run in current slice
++  int priority_level;    // For MLFQ: Current priority queue (0-3)
++  int ticks_in_queue;    // For MLFQ: Ticks run in current queue slice
+ };
+ 
+ // Process memory is laid out contiguously, low addresses first:
+--- a/kernel/syscall.c
++++ b/kernel/syscall.c
+@@ -101,6 +101,7 @@
+ [SYS_getpid]  sys_getpid,
+ [SYS_sbrk]    sys_sbrk,
+ [SYS_sleep]   sys_sleep,
++[SYS_getreadcount] sys_getreadcount,
+ [SYS_uptime]  sys_uptime,
+ [SYS_open]    sys_open,
+ [SYS_write]   sys_write,
+--- a/kernel/syscall.h
++++ b/kernel/syscall.h
+ // System call numbers
+ #define SYS_fork    1
+ #define SYS_exit    2
+@@ -20,5 +20,6 @@
+ #define SYS_link   19
+ #define SYS_mkdir  20
+ #define SYS_close  21
++#define SYS_getreadcount 22
+ 
+ 
+--- a/kernel/sysfile.c
++++ b/kernel/sysfile.c
+@@ -13,10 +13,14 @@
+ 
+ struct {
+   struct spinlock lock;
+   struct file file[NFILE];
+ } ftable;
+ 
++struct spinlock readcount_lock;
++uint global_read_count = 0;
++
+ void
+ fileinit(void)
+ {
+   initlock(&ftable.lock, "ftable");
++  initlock(&readcount_lock, "readcount");
+ }
+ 
+ // Allocate a file structure.
+@@ -101,6 +105,17 @@
+     return -1;
+ 
+   if((n = fileread(f, p, n)) > 0){
++    acquire(&readcount_lock);
++    // Add read bytes to global counter.
++    // Unsigned int handles wrap-around automatically.
++    // Per requirements: "Handle overflow by wrapping around to 0."
++    // This is the default behavior of uint arithmetic.
++    // We could explicitly check:
++    // if (UINT_MAX - global_read_count < n)
++    //   global_read_count = n - (UINT_MAX - global_read_count) - 1;
++    // else
++    global_read_count += n; // Simple addition handles overflow wrap
++    release(&readcount_lock);
+     release(&f->lock);
+     return n;
+   }
+--- a/kernel/sysproc.c
++++ b/kernel/sysproc.c
+@@ -86,3 +86,14 @@
+   release(&tickslock);
+   return xticks;
+ }
++
++// System call to get the global read count.
++uint
++sys_getreadcount(void)
++{
++  uint count;
++  acquire(&readcount_lock);
++  count = global_read_count;
++  release(&readcount_lock);
++  return count;
++}
+--- a/kernel/trap.c
++++ b/kernel/trap.c
+@@ -19,6 +19,9 @@
+ extern uint ticks;
+ 
+ void
++trap(struct trapframe *tf)
++{
++  static uint boost_timer = 0; // For MLFQ priority boost
++
+ trap(struct trapframe *tf)
+ {
+   if(tf->trapno == T_SYSCALL){
+@@ -62,10 +65,88 @@
+               }
+               lapiceoi();
+             
++              #if defined(MLFQ)
++              // MLFQ: Increment boost timer only on CPU 0 to do it once per tick
++              if(cpuid() == 0) {
++                boost_timer++;
++                // Priority boost every 48 ticks
++                if(boost_timer >= 48){
++                  boost_all_procs();
++                  boost_timer = 0;
++                }
++              }
++            
++              // MLFQ Logic: Handle preemption, slice expiry, demotion
++              if(myproc() && myproc()->state == RUNNING) {
++                myproc()->ticks_in_queue++; // Count tick for this process's slice
++            
++                // 1. Check for high-priority process arrival (preemption)
++                struct proc *p;
++                int higher_prio_exists = 0;
++                // No need to lock ptable, yield() will acquire it. Just peek.
++                for(p = ptable.proc; p < &ptable.proc[NPROC]; p++){
++                  if(p->state == RUNNABLE && p->priority_level < myproc()->priority_level){
++                    higher_prio_exists = 1;
++                    break;
++                  }
++                }
++                if(higher_prio_exists){
++                  yield(); // Higher priority process is waiting, yield CPU
++                  break;   // Exit trap handler
++                }
++            
++                // 2. Check slice expiry and demote
++                int slice_done = 0;
++                switch(myproc()->priority_level) {
++                  case 0: // Q0 slice = 1
++                    if(myproc()->ticks_in_queue >= 1) slice_done = 1;
++                    break;
++                  case 1: // Q1 slice = 4
++                    if(myproc()->ticks_in_queue >= 4) slice_done = 1;
++                    break;
++                  case 2: // Q2 slice = 8
++                    if(myproc()->ticks_in_queue >= 8) slice_done = 1;
++                    break;
++                  case 3: // Q3 slice = 16 (RR)
++                    if(myproc()->ticks_in_queue >= 16) {
++                      myproc()->ticks_in_queue = 0; // Reset slice, stay in Q3
++                      yield(); // Yield for RR
++                    }
++                    break; // Do not demote from Q3
++                }
++            
++                if(slice_done) {
++                  demote_proc(myproc()); // Demote to next queue
++                  yield(); // Give up CPU
++                }
++              }
++              #elif defined(CFS)
++              // CFS Logic: Update vruntime and check if time slice is exhausted
++              if(myproc() && myproc()->state == RUNNING) {
++                // Update vruntime using a scaled numerator for integer precision
++                // Base (nice 0, weight 1024) increases vruntime by 100 per tick.
++                // Higher prio (bigger weight) -> smaller vruntime increase.
++                // Lower prio (smaller weight) -> bigger vruntime increase.
++                uint delta_vruntime = 102400 / myproc()->weight; // Scaled by 100
++                if(delta_vruntime == 0)
++                  delta_vruntime = 1; // Ensure it always increases at least 1 unit
++                
++                myproc()->vruntime += delta_vruntime;
++                myproc()->ticks_in_slice++; 
++            
++                // If slice is used up, yield to scheduler
++                if(myproc()->ticks_in_slice >= myproc()->time_slice) {
++                  yield();
++                }
++              }
++              #else
+               // Force process to give up CPU on clock tick.
+               // If interrupts were on while locks held, would need to check nlock.
+               if(myproc() && myproc()->state == RUNNING && (tf->cs&3) == 3)
+                 yield();
++              #endif
++
+               break;
+             case T_IRQ0 + IRQ_IDE:
+               ideintr();
+--- a/user/user.h
++++ b/user/user.h
+@@ -21,6 +21,7 @@
+ int getpid(void);
+ char* sbrk(int);
+ int sleep(int);
++int getreadcount(void);
+ int uptime(void);
+ 
+ // ulib.c
+--- a/user/usys.S
++++ b/user/usys.S
+ SYSCALL(getpid)
+ SYSCALL(sbrk)
+ SYSCALL(sleep)
++SYSCALL(getreadcount)
+ SYSCALL(uptime)
+ SYSCALL(open)
+ SYSCALL(write)
